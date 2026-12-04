@@ -42,8 +42,9 @@
 
 ## 文档导航
 
-本手册共四篇正文，建议按顺序读，也可以按角色跳转：
+本手册共五篇正文（1 篇概念入门 + 4 篇企业工程落地），建议按顺序读，也可以按角色跳转：
 
+0. [00-overview-ui-sdk-and-webmcp.md](./00-overview-ui-sdk-and-webmcp.md)：概念入门与速览——一文看懂 Vercel UI SDK 与 WebMCP 的原理、官方基准对比（56 秒变 13 秒）、`chrome-devtools-mcp` 本地联调配置、核心权限机制与最小上手步骤。
 1. [01-architecture-and-enterprise-adaptation.md](./01-architecture-and-enterprise-adaptation.md)：整体五层架构拆解，以及前后端分离企业项目的 BFF、RBAC、分级确认、存量组件库共存/替换、敏感区边界和复杂页面（虚拟表格、微前端、i18n）改造方案。
 2. [02-pitfalls-and-fixes.md](./02-pitfalls-and-fixes.md)：实打实踩过的 16 个深坑（12 个核心前端与交互坑 + 4 个前后端分离与上线实测新坑），涵盖 HTML `submit` 信任事件陷阱、焦点归还闪关、非模态弹窗隔离、异步提交竞态、Toast 遮挡确认卡、菜单单子项 `data-agent-hidden` 传染、白名单门禁误伤弹层触发器、推理模型 `max_tokens` 截断、BFF `Flusher` 丢失等，每条附现象、根因、解法与企业注意事项。
 3. [03-diagnostics-and-testing.md](./03-diagnostics-and-testing.md)：全链路结构化诊断采集、10 类错误归因与自纠提示（含独立的 `policy_blocked`）、零隐私泄露白名单导出，以及 Vitest + 10 条 Mock-LLM Playwright 黄金回归与全站路由重名自动巡检体系。
@@ -51,6 +52,7 @@
 
 ### 按角色阅读建议
 
+- **首次接触 UI SDK / WebMCP 的研发或产品**：先读第 0 篇，快速建立「界面即 API」和双出口的整体概念。
 - **架构师 / 技术负责人**：先读第 1 篇和第 4 篇，重点对齐 BFF 代理、RBAC 边界、L0 到 L2 确认治理和分阶段排期。
 - **前端核心开发**：通读第 1 篇前半段、第 2 篇和第 3 篇，第 2 篇里的 16 个坑几乎每个都会在中后台系统里复现。
 - **后端 / 安全团队**：重点看第 1 篇的「企业级前后端分离改造」一节和第 4 篇的安全审计 Checklist。
