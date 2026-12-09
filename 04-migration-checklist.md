@@ -16,8 +16,8 @@
 
 **目标**：打通企业合规的 LLM 链路，让 AI 先「看得懂当前页面」，不开放任何写操作。
 
-- 搭建 AI BFF 代理接口（流式 SSE、透传企业登录态与租户配额、DLP 脱敏、服务端审计日志与 `X-AI-Run-Id` 生成）。
-- 前端接入停靠式 AI 侧边栏壳子与布局联动（桌面停靠 / 窄屏抽屉），底层 `createAgent()` 单例只开放 `snapshot` 与 `query`（`act` 先关闭或仅限只读导航）。
+- 搭建 AI BFF 代理接口（流式 SSE、透传企业登录态与租户配额、DLP 脱敏、服务端审计日志与 `X-AI-Run-Id` 生成）；出厂建议默认关闭（`ai_enabled = false`），配套仅平台管理员可访问的 `/settings` 在线热重载设置页（数据库覆盖环境变量免重启生效、API Key 只写不读仅回显掩码尾号、变更写审计）。
+- 前端在持久应用壳层（`#scroll-root` 之外）接入 AI 助手面板：按业务界面密度选定**桌面停靠挤压式侧边栏**（适合宽屏双栏对照）或**全局浮空贴边式面板**（`position: fixed` 主内容区零挤压，可选右边缘自动隐藏与顶部钉住开关，样式与交互实现参考 [05-reference-ui-and-interaction-patterns.md](./05-reference-ui-and-interaction-patterns.md)）；同时为路由 `<Outlet />` 单独包裹局部 `<CatchBoundary>` + `<Suspense fallback={null}>` 并配置 `view-transition-name: ai-sidebar` 禁动画隔离，确保切页零闪烁、零重挂（详见 [02-pitfalls-and-fixes.md](./02-pitfalls-and-fixes.md) 坑 19）。此阶段底层 `createAgent()` 单例只开放 `snapshot` 与 `query`（`act` 先关闭或仅限只读导航）。
 - 挑 1 到 2 个核心高频业务页试点：把关键列表/表格用 `definePrimitive` 包上 `DataView`，敏感字段挂 `data-agent-hidden="true"`；如果系统是 Keep-Alive 多标签页工作台，立刻在非激活 Tab 容器上加上 `data-agent-hidden="true"`。
 - **阶段验收**：员工能对着当前页面问复杂筛选、状态核对、跨字段解释类问题，响应基于真实 DOM 快照而非瞎编，且前端零密钥泄露。
 
@@ -38,7 +38,8 @@
 
 - 针对诊断热点（`repeatedTargetHotspots` 暴露出的多次翻页 `query`），封装只读聚合 `customTools`（严格继承当前登录人 RBAC）。
 - 针对批量修改、权限变更、不可逆删除等 L2 高风险操作，落地 `preview_*` 预演 + 服务端签发短时 `confirmToken` + 乐观锁 `expectedVersion` / `Idempotency-Key` 提交链路，并在旧 L2 接口上拦截 `X-Source: ai_chat | webmcp` 直调绕过（返回 403，不改动 `human` 既有流程）。
-- 接入 `registerAppWebMcp()`（建议默认关闭，由系统设置门控）复用同一套 `allow` 门禁、确认宿主兜底（侧边栏关闭时降级独立确认弹窗）、接管互斥（`isWorkspaceBusyForWebMcp()`）与卸载 `AbortError` 吞错处理。
+- 接入 `registerAppWebMcp()` 兼容 `navigator.modelContext` / `document.modelContext`，复用同一套 `allow` RBAC 门禁、确认宿主兜底（面板关闭时降级独立确认弹窗）、接管互斥（`isWorkspaceBusyForWebMcp()`）与卸载 `AbortError` 吞错处理。治理上明确区分纯本地零服务端配额的浏览器 WebMCP 与消耗企业配额的站内 AI BFF：研发/运维技术平台推荐**默认就地暴露 WebMCP**（开箱即用），强监管环境可由平台级系统策略统一门控；**无论哪种策略，都不在普通员工的个人偏好页放置晦涩的开发者 WebMCP 开关或诊断按钮**（将脱敏诊断复制入口收口至 AI 面板顶栏或管理员设置页）。
+- （可选）接入用户级云端会话归档与跨设备同步：`ai_chat_sessions` 严格按 `(id, user_id)` 隔离（跨用户读写返回 `404`），前端通过串行合并队列 `SessionArchiveQueue` 消解流式并发 `PUT` 乱序覆盖（参考 [05-reference-ui-and-interaction-patterns.md](./05-reference-ui-and-interaction-patterns.md)）。
 - 如存在微前端，统一由基座托管唯一 `AgentBridge` 且在打包器将 `@ui-sdk/core` 设为单例共享。
 - **阶段验收**：站内 AI 与外部 WebMCP 并发调用不会互相打架；L2 写操作篡改请求体或版本冲突时后端稳定拦截返回 409 / 403。
 
@@ -80,21 +81,27 @@
 - [ ] 业务接口与自定义工具后端端点全部复用当前用户的真实身份与 RBAC 校验，没有任何 AI 专属提权通道。
 - [ ] 业务审计表已落库记录 `X-Source`（`human` / `ai_chat` / `webmcp`，非法值返回 400）、`X-AI-Run-Id`、真实操作人及变更明细，且后端异步任务已显式透传来源上下文。
 - [ ] L2 高风险写操作已实现服务端 `preview` 确认令牌校验、乐观锁（`version` / `ETag`）与幂等键防重放；旧 L2 接口已拦截 `X-Source: ai_chat | webmcp` 直调绕过。
+- [ ] 站内 AI 助手支持默认关闭（`ai_enabled = false`）及平台管理员专属在线热重载配置（如 `/settings` 绑定 `settings:manage` 权限并拒绝 AI 来源直调）：数据库配置实时覆盖环境变量免重启生效，API Key 严格只写不读（仅回显掩码尾号 `ai_api_key_masked`，支持留空保持与显式清除），每次修改均记录审计日志。
+- [ ] （可选）若启用用户级云端会话归档，`ai_chat_sessions` 的列表、读取、保存与删除接口均严格绑定当前登录 `user_id`（跨用户访问或覆盖他人会话 ID 一律返回 `404`），限制单会话消息条数与请求体积，且前端通过串行合并队列（`SessionArchiveQueue`）防止流式并发 `PUT` 乱序覆盖。
 
 ### 2. 前端原语与页面交互
 
 - [ ] 所有异步提交按钮在请求飞行期间挂 `aria-busy="true"`，且点击回调不向 `@ui-sdk` 返回长挂起的业务弹窗 Promise。
 - [ ] `MenuTrigger` / `PopoverTrigger` / `Combobox` 触发器未出现按钮双注册（封装 `<Button>` 已传入 `native={true}` 或使用原生 `<button>`）；菜单键盘选择兼容业务 `onClick` 且不冒泡触发表格行跳转；`Select` 未展开态能正确回显当前选中项文案。
-- [ ] 停靠 AI 侧边栏打开时，业务 `Dialog` / `Sheet` 挂载在工作区容器内且 `modal={false}`，背景 `#scroll-root` 已通过引用计数隔离（窄屏内联弹窗不会自我隐藏）。
+- [ ] 站内 AI 面板打开时（停靠式或全局浮空式），业务 `Dialog` / `Sheet` 挂载在工作区容器内且 `modal={false}`，背景 `#scroll-root` 已通过引用计数隔离（窄屏内联弹窗不会自我隐藏）；弹窗内所有判断面板状态的 React Hooks 均在组件顶层无条件调用，未写在布尔短路右侧（详见 [02-pitfalls-and-fixes.md](./02-pitfalls-and-fixes.md) 坑 22）。
+- [ ] AI 助手面板挂载在持久应用壳层（`#scroll-root` 之外），路由出口 `<Outlet />` 已在 `#scroll-root` 内单独包裹局部 `<CatchBoundary>` 与 `<Suspense fallback={null}>`，且面板根容器声明了 `view-transition-name: ai-sidebar`（禁用交叉淡入动画），切换懒加载路由或子页面渲染报错时绝不闪烁、不卸载活跃的 SSE 流（详见 [02-pitfalls-and-fixes.md](./02-pitfalls-and-fixes.md) 坑 19）。
 - [ ] Keep-Alive 多标签页工作台的非激活 Tab 容器已动态设置 `data-agent-hidden="true"`。
 - [ ] `Popover` / `Combobox` / `MultiCombobox` 的 `focus-out` 已正确区分 `focusin`（`event.target`）与 `focusout`（`event.relatedTarget`），焦点回到 AI 侧边栏或确认卡时不会闪关。
 - [ ] 接管锁在捕获阶段放行程序化 `click` 派生的浏览器 `isTrusted: true` `submit` 事件，`<form onSubmit>` 表单在接管态下可正常提交。
-- [ ] 全局 Toast / 通知 / 悬浮球已避开停靠 AI 侧边栏底部的确认卡区域（若弹窗进入 Top Layer，Toast 改用 `popover="manual"` + `bindPersistentLayer`），且同时具备 `data-takeover-exempt` 与弹层保活选择器配置。
+- [ ] 顶部接管提示条与边框光环在 `phase !== "idle"`（流式推理 `standby`、工具执行 `acting` 与 `paused`）全程常驻（采用全局浮空面板时，展开态下顶部接管条已做右侧避让偏移防头部碰撞，见坑 22）；主工作区在 `standby` 与 `acting` 全阶段捕获非被动 `wheel` / `touchmove` 滚动意图并立即触发暂停，且暂停时保留当前打开的 L1/L2 确认卡不误拒（详见 [02-pitfalls-and-fixes.md](./02-pitfalls-and-fixes.md) 坑 18）。
+- [ ] AI 面板根容器具备非被动滚轮边界拦截防底层主页面穿透，且回复中仅横向滚动的 Markdown 表格包装器与代码块已拆分为 `overscroll-behavior-x: contain; overscroll-behavior-y: auto`（JS 纵向可滚判定同步跳过纯横向容器），光标悬停表格时纵向滚轮顺畅滚动消息列表（详见 [02-pitfalls-and-fixes.md](./02-pitfalls-and-fixes.md) 坑 17）。
+- [ ] 全局 Toast / 通知 / 悬浮球已避开 AI 面板底部的确认卡区域（若弹窗进入 Top Layer，Toast 改用 `popover="manual"` + `bindPersistentLayer`），同时标记 `data-takeover-exempt`、`data-agent-hidden="true"` 与弹层保活选择器；弹窗底部 `<DialogCancel>` 在文案与头部关闭按钮同名（如「关闭 / Close」）时自动标记 `data-agent-hidden="true"`，消除三方关闭按钮重名冲突（详见 [02-pitfalls-and-fixes.md](./02-pitfalls-and-fixes.md) 坑 20）。
 - [ ] 列表行操作按钮与卡片按钮已带实体上下文消歧，同屏可见交互控件无重名冲突；`<Field>` 严格一字段一控件；`DataView` 行摘要覆盖高频汇总所需的关键维度。
 - [ ] `allow` 门禁将非变更弹层/菜单/下拉的开合与关闭弹窗按 L0 放行，写分级作用于具体操作项，且目标元素解析覆盖 portaled 菜单项与 `[data-slot="popover-content"]`。
 - [ ] 路由跳转与未保存拦截弹窗（`useBlocker` / `beforeRouteLeave`）已纳入 `waitForRouteChange` 提前退出判断；`wait_for` 作用域严格限定在 `#main` 内。
+- [ ] `act` 桥接层在弹窗保存/关闭卸载与未保存脏表单拦截时显式返回 `overlayClosed: true` 与 `dirtyDiscardPromptOpen: true` 状态信号（坑 20）；触达工具轮次上限或手动停止时提供零文本注入的「继续」按钮，并在 `finally`（及会话归档清洗）中为所有未完成 `tool_calls` 自动补齐 `{ ok: false, stopped: true }` 的合成 `role: "tool"` 闭合消息，防止下一轮请求报 `400`（详见 [02-pitfalls-and-fixes.md](./02-pitfalls-and-fixes.md) 坑 21）。
 - [ ] 前端流式消费器已处理 `finish_reason=length`：清理残缺工具标签、丢弃未闭合半截工具调用、支持有限次自动续写与手动「继续」兜底。
-- [ ] 若开启 WebMCP（建议默认关闭并由系统设置门控），卸载/HMR 时对 `document.modelContext.registerTool` 返回的 Promise 捕获了 `AbortError`，且在内置 AI 接管期间拒绝外部并发写调用。
+- [ ] 浏览器原生 WebMCP 注册（默认就地暴露或按平台策略门控，不在普通用户个人偏好页暴露开发者开关）兼容 `navigator.modelContext` / `document.modelContext`，在卸载/HMR 时对 `registerTool` 返回的 Promise 捕获了 `AbortError`，且在内置 AI 接管、确认或另一外部写操作在途期间拒绝并发写调用。
 
 ### 3. 安全、权限与合规
 
@@ -105,14 +112,14 @@
 
 ### 4. Prompt 与诊断可观测
 
-- [ ] System Prompt 已约束单次 `act` 边界（导航或异步提交后必须结束本次 `act`），给出浮层/命令面板正确传 `args` 的简短示例，并引导跨多条资源的汇总查询优先调用只读聚合工具。
+- [ ] System Prompt 已约束单次 `act` 边界（导航、异步提交或收到 `overlayClosed: true` 后必须重新 `snapshot`，收到 `dirtyDiscardPromptOpen: true` 时显式选择放弃或继续编辑），给出浮层/命令面板正确传 `args` 的简短示例，并引导跨多条资源的汇总查询优先调用只读聚合工具。
 - [ ] 若支持多语言（i18n），System Prompt 导航地图随当前语言包同步切换，自定义工具枚举入参保持语言无关的稳定常量。
-- [ ] 诊断录制器从对话第 1 步即开启（覆盖成功调用与 `agent.subscribe` 弹层事件），支持多段续跑聚合与环形缓冲计数。
+- [ ] 诊断录制器从对话第 1 步即开启，已将单次工具耗时拆分为 `confirmWaitMs`（等待人工确认耗时）与 `execDurationMs`（真实执行与收敛耗时），记录多步合并 `act` 的动作序列、匿名目标别名及单次调用内开闭弹窗的跃迁计数，并支持多段续跑聚合与环形缓冲计数（详见 [03-diagnostics-and-testing.md](./03-diagnostics-and-testing.md)）。
 - [ ] 10 类错误码（`policy_blocked` 与 `user_rejected` 独立分离）均输出可直接执行的中文（或目标语言）恢复 `hint`，`control_disabled` 自动回传表单校验提示文案。
-- [ ] 已提供一键复制脱敏诊断日志或直连工单/监控的上报入口，并与后端 `X-AI-Run-Id` 对齐。
+- [ ] 一键复制脱敏诊断日志（或直连工单/监控的上报入口）已收口在 AI 助手面板顶栏或管理员系统设置页（未塞入普通员工个人偏好页），并与后端 `X-AI-Run-Id` 对齐。
 
 ### 5. 测试与灰度发布
 
 - [ ] Vitest 单元测试覆盖接管状态机、10 类错误分类器（含 `policy_blocked` vs `user_rejected`）、白名单脱敏导出、SSE 跨块解析与 `finish_reason=length` 残缺清理/续写、引用计数背景隔离。
-- [ ] CI 已接入确定性 Mock-LLM 的 Playwright Chromium 回归套件，跑通 10 条黄金用例（6 条基础交互 + L2 预演/确认卡、L2 防篡改 403/冲突 409、行菜单 L0/L1/L2 分流、`finish_reason=length` 续写）以及全站路由 `snapshot()` 重名自动巡检。
+- [ ] CI 已接入确定性 Mock-LLM 的 Playwright Chromium 回归套件，跑通 10 条核心黄金用例与生产韧性扩展用例（含悬停表格滚轮传递、工作区滚轮暂停保活确认卡、切路由面板零重挂与贴边自动收起、中途停止合成 `stopped` 闭合与无文字续跑、用户级云端会话归档隔离，详见 [03-diagnostics-and-testing.md](./03-diagnostics-and-testing.md)），以及全站路由 `snapshot()` 重名自动巡检。
 - [ ] 内部灰度期间抽查诊断日志：前端根因报错 < 1%、`unknown` < 1%、热点循环 `repeatedTargetHotspots` 已针对性收敛后再扩量。

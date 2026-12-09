@@ -1,6 +1,6 @@
-# 02. 实战踩坑实录与根治方案（16 坑全记录）
+# 02. 实战踩坑实录与根治方案（22 坑全记录）
 
-这篇只写真实 Chromium 浏览器与前后端分离生产环境里撞出来、通过诊断日志和源码定位根治过的 16 个问题：其中坑 1 到坑 12 是 `@ui-sdk` + 停靠式 AI 侧边栏 + 接管锁 + 非模态弹窗的通用基础坑；坑 13 到坑 16 是前后端分离企业项目上线复测中进一步暴露出的门禁、推理模型和 BFF 流式坑。
+这篇只写真实 Chromium 浏览器与前后端分离生产环境里撞出来、通过诊断日志和源码定位根治过的 22 个问题：其中坑 1 到坑 12 是 `@ui-sdk` + 停靠式 AI 侧边栏 + 接管锁 + 非模态弹窗的通用基础坑；坑 13 到坑 16 是前后端分离企业项目上线复测中进一步暴露出的门禁、推理模型和 BFF 流式坑；坑 17 到坑 22 是生产环境真实操作员脱敏诊断日志与全局浮空助手连续 5 轮发版迭代中揪出的滚轮死锁、接管生命周期、路由切换防闪、弹窗消歧、无文字续跑与响应式碰撞坑。
 
 每条按「现象 -> 根因 -> 落地解法 -> 企业项目注意点」展开，方便直接拿去做代码评审和防回归。
 
@@ -317,3 +317,164 @@ BFF 给模型代理默认配了 `AI_CHAT_MAX_TOKENS=4096`。接入带长思考�
 
 **企业项目注意点**
 上线前别只看接口返回 `200`，直接用 `curl -N` 打经过生产同款反代的 `/api/v1/ai/chat`（或在 Playwright 里测首字节到首条 SSE chunk 的到达间隔），确认每个 `data:` 分片都能毫秒级实时刷出，而不是等结束才整包返回。
+
+---
+
+## 坑 17：横向滚动容器（Markdown 表格 / 代码块）设 `overflow-x: auto` + `overscroll-behavior: contain`，导致悬停表格时纵向滚轮死锁
+
+**现象**
+AI 助手在 400px 宽的侧边栏里输出了带多列 GFM Markdown 表格或长单行代码块的巡检报告，消息列表（`.ai-messages`）已经超出可视高度。操作员把鼠标移到消息区用滚轮下滑阅读，滚到一半光标刚好落进表格单元格（`.ai-md-table-wrap td`）或代码块（`.ai-markdown pre`）上，整个纵向滚动瞬间「卡死」，无论怎么拨动滚轮都纹丝不动，必须把光标挪到表格外的空白边距才能继续滚动。
+
+**根因**
+两层机制叠加，把一个纯横向包装盒变成了纵向滚轮死锁陷阱：
+1. **CSS Overflow Level 3 隐式轴升级 + 双轴 `overscroll-behavior` 简写**：为了防止宽表格和长代码撑爆侧栏，`.ai-md-table-wrap` 和 `.ai-markdown pre` 设了 `overflow-x: auto`（未显式声明 `overflow-y`，初始值为 `visible`）。根据 CSS Overflow Level 3 规范，只要任一轴的计算值不是 `visible`，另一轴的 `visible` 会被浏览器内核强制隐式升级为 `auto`。于是这个原本只想横向滚动、纵向可滚行程为 `0px`（`scrollHeight === clientHeight`）的包装容器，在 Chromium 里同时成了一个**纵向滚动容器**。紧接着开发为了防滚动穿透随手写了简写 `overscroll-behavior: contain`（等价于同时设置 `overscroll-behavior-x: contain` 和 `overscroll-behavior-y: contain`），等于给一个纵向滚不动（0px 行程）的盒子焊死了纵向滚动链阻断墙，纵向 `wheel` 事件到达表格后既滚不动自身，也无法向上传递（scroll chaining）给外层的 `.ai-messages`；
+2. **JS 边界守卫被内层隐式 `auto` 容器与亚像素误差误导**：侧边栏根节点挂了非被动 `wheel` 监听器（`canScrollWithinSidebar`）阻止滚到底后穿透主页面。如果在向上遍历祖先节点匹配 `/(auto|scroll)/.test(style.overflowY)` 时没有跳过这类仅横向滚动的 Markdown 包装盒，一旦遇到高分屏缩放下的 `1px` 亚像素舍入误差或横向滚动条高度计算偏差，JS 边界判定也会错误接管或误拦事件。
+
+**落地解法**
+CSS 分轴声明与 JS 纵向判定双管齐下：
+1. **CSS 拆开 X/Y 轴 `overscroll-behavior`**：在 `.ai-md-table-wrap`、`.ai-markdown pre` 与可展开工具载荷 `.ai-tool-pre` 上，严禁用双轴简写，统一拆分为 `overscroll-behavior-x: contain; overscroll-behavior-y: auto;`。既阻止横向滑到头触发浏览器的历史前进/后退手势，又允许纵向滚轮顺畅向上链式传递给 `.ai-messages`，最终由外层 `.ai-messages` 和 `.ai-sidebar` 的 `overscroll-behavior: contain` 在面板最外层兜底锁死；
+2. **JS `canScrollWithinSidebar` 按轴分流并跳过纯横向包装盒**：先按 `Math.abs(deltaX) > Math.abs(deltaY)` 区分横向与纵向手势；在纵向分支（`deltaY !== 0`）显式跳过 `.ai-md-table-wrap` 与 `.ai-markdown pre` 等纯横向 Markdown 包装容器，并对所有滚动边界比较加 `+ 1` 像素容差（`el.scrollHeight > el.clientHeight + 1`）消除高 DPI 亚像素抖动，直接向上判定真正承担纵向滚动的 `.ai-messages`、`.ai-history-list`、`textarea` 或带 `max-height` 的 `.ai-tool-pre`。
+
+**企业项目注意点**
+所有在窄侧边栏里渲染富文本、日志片段、SQL/JSON 预览或宽表格的容器（包括第三方 Markdown 组件套的 `.table-responsive`），只要写了 `overflow-x: auto`，切忌配简写 `overscroll-behavior: contain`。而且 Playwright 回归测试不能靠改 `el.scrollTop` 偷懒，必须把真实鼠标 `mouse.move` 到表格 `td` 单元格中心后再调 `page.mouse.wheel(0, 220)`，同时断言 `.ai-messages.scrollTop > 0` 且 `window.scrollY === 0`。
+
+---
+
+## 坑 18：接管提示栏仅在确认/点击瞬间出现、侧栏滚轮穿透底层页面，以及滚动主页面未触发接管暂停（或暂停误拒打开中的确认卡）
+
+**现象**
+上线初期操作员连续反馈了三个相互关联的接管交互缺陷：
+1. 发送指令后 AI 正在流式思考（`standby`）或调用只读工具，页面顶部没有任何接管状态提示，直到某一步弹确认卡或点击控件的那几百毫秒才闪出提示条，操作员误以为 AI 没在运行而去点页面；
+2. 浮空或停靠 AI 面板刚打开、消息尚未撑满可视区，或者光标停在面板顶部标题栏 `.ai-head` / 底部输入框外框拨动滚轮时，底下主工作区页面跟着上下乱滚；
+3. AI 正在操作页面时，操作员在主工作区 `#scroll-root` 上拨动滚轮想看下方表格，不仅主页面被滚走了，接管状态还没自动切入 `paused`；而如果在 `pauseTakeover` 里一刀切调用 `actingAbortController.abort()`，当操作员为了核对一条正在打开的 L1/L2 确认卡而去滚动主页面查看上下文时，这个滚动暂停又会把待批确认卡直接当成取消给拒掉（`user_rejected`）。
+
+**根因**
+1. **接管 UI 可见性只绑了 `acting` 子阶段**：`TakeoverTopLayer` 未覆盖占整轮耗时大头的模型流式等待阶段 `standby`，导致接管视觉反馈断成碎片；
+2. **CSS `overscroll-behavior: contain` 无法拦截非滚动区**：该 CSS 属性只在目标处于**自身可滚动的激活滚动容器内**时才阻断滚动链。当光标落在不可滚动的 `.ai-head`、`.ai-composer` 外框，或尚未溢出的空 `.ai-messages` 上时，原生 `wheel` / `touchmove` 会直接穿透 `position: fixed` 的 `.ai-sidebar` 落到底层文档；
+3. **工作区捕获守卫漏拦 `wheel` / `touchmove` 且暂停中止未区分确认态**：`installTakeoverGuards` 起初只拦了指针点击、键盘与表单提交，漏了捕获阶段的滚轮与触控滑动；同时 `pauseTakeover` 没有检查当前是否挂着待决人工确认请求（`getActiveConfirmRequest() !== null`），一旦 abort 当前步骤信号，绑定在该信号上的确认 Promise 就会立即按取消结算。
+
+**落地解法**
+把「全周期提示常驻 + 侧栏滚轮封闭隔离 + 工作区滚轮暂停保卡」串成完整闭环：
+1. **全运行周期常驻接管层**：会话循环启动时调 `startTakeoverRun()` 进入 `standby`，单步工具执行切 `acting`、执行完回落 `standby`，整场运行结束才 `stopTakeover()` 回 `idle`；`TakeoverTopLayer` 改为 `visible = takeover.phase !== "idle"`，在 `standby`、`acting`、`paused` 全程常驻展示顶部胶囊与边框光效（按钮明确区分为「暂停 / 继续」与「结束接管」，并通过 `subscribeTakeover` 与侧栏 `AbortController` 双向同步）；
+2. **侧栏根容器非被动 `wheel` / `touchmove` 边界守卫**：在 `.ai-sidebar` 根节点挂载 `{ passive: false }` 的 `wheel` 和 `touchmove` 监听（放行 `event.ctrlKey` 缩放手势），一旦 `canScrollWithinSidebar(root, event.target, deltaX, deltaY)` 判定当前方向在侧栏内部已无可滚行程（或位于标题栏、空列表等不可滚区域），立即 `event.preventDefault()`，彻底杜绝向底层 `window` 穿透；同时仅在距离底部 `<= 56px`（`stickToBottomRef.current === true`）时才随流式输出自动滚底，用户上滑看历史或展开工具卡片时绝不强拉回底部；
+3. **工作区捕获阶段滚轮暂停 + 待决确认卡保活**：`installTakeoverGuards` 在 `isTakeoverOperating()`（覆盖 `standby` 与 `acting`）期间，对非豁免区（`!isTakeoverExemptTarget(event.target)`）注册 `{ capture: true, passive: false }` 的 `wheel` 与 `touchmove` 拦截，执行 `event.preventDefault(); event.stopPropagation(); pauseTakeover("user_scroll")`。关键保护点是在 `pauseTakeover` 内先判断 `const confirmOpen = getActiveConfirmRequest() !== null`，**仅当 `!confirmOpen` 时才 abort `actingAbortController`**；点击「继续」恢复接管（`resumeTakeover`）时，若 `confirmOpen && actingAbortController !== null` 则恢复回 `acting` 态，让操作员在审批前可以安心暂停查看主页面而不丢失打开中的确认卡。
+
+**企业项目注意点**
+企业后台操作员面对写操作确认卡时，「先滚一下主页面核对原表数据，再回侧栏点批准」是最自然的动作。接管锁既要防止误滚误点打乱 AI 定位，也必须确保「暂停看一眼页面」不会误杀正在等待人工审批的 L1/L2 确认卡。
+
+---
+
+## 坑 19：切换路由时 AI 助手面板闪烁、卸载重挂（`<Outlet />` Suspense / ErrorBoundary 冒泡与 View Transitions 根快照污染）
+
+**现象**
+AI 助手面板作为全局组件挂在认证外壳 `Shell` 下，但在跨页面切换路由（人工点击左导航或 AI 自动跳转）时出现两类稳定性与视觉故障：
+1. 首次跳往某个按需懒加载（`React.lazy`）的子路由，或某个业务子页面因后端历史数据缺字段（例如可空数组为 `null` 时直接调 `.map()`）抛出渲染异常时，右侧整个 AI 面板连同正在进行的对话瞬间被卸载清空或随整页一起崩溃；
+2. 即便目标路由代码已预加载且 DOM 节点并未卸载，只要路由开启了浏览器原生 View Transitions，每次切页时固定在右侧的浮空 AI 面板都会跟着主页面一起做 120ms 到 180ms 的半透明交叉淡入淡出闪烁。
+
+**根因**
+1. **`<Outlet />` 缺少局部 `<Suspense>` 导致挂起向上冒泡**：如果 `#scroll-root` 内的 `<Outlet />` 外层没有紧包一层局部 `<Suspense>`，子路由异步加载 chunk 抛出的 Promise 会一路向上冒泡到包裹整个 `Shell`（甚至应用根节点）的外层 `<Suspense>`，导致同级的 `<AssistantSidebar />` 被一并挂起隐藏甚至重挂；
+2. **`<Outlet />` 缺少局部错误边界导致子页异常击穿外壳**：同理，没有局部错误边界兜底时，单个子页面的运行时空指针会直接炸毁整棵 `Shell` 组件树，用户连点开 AI 面板顶部导出脱敏诊断日志排障的机会都没有；
+3. **View Transitions 默认把固定面板压入 `root` 位图快照**：开启路由级 `defaultViewTransition: true` 后，浏览器默认把整个视口（含 `position: fixed` 的 `.ai-sidebar`）拍进 `::view-transition-old(root)` 与 `::view-transition-new(root)` 做交叉渐变动画，造成固定侧栏出现重影与闪烁。
+
+**落地解法**
+从 React 组件树边界与浏览器合成层快照两处同时隔离：
+1. **`#scroll-root` 内给 `<Outlet />` 套紧局部错误边界与 `<Suspense fallback={null}>`**：在布局外壳 `Shell` 中，将 `<CatchBoundary getResetKey={() => path}>`（或局部 `ErrorBoundary`）与 `<Suspense fallback={null}>` 严格限制在 `#scroll-root` 内部包裹 `<Outlet />`，并给外层 `<LazyAssistantSidebar />` 单独配独立的 `<Suspense fallback={null}>`。任何子路由的懒加载挂起与渲染崩溃都被彻底关在 `#scroll-root` 沙箱内（同时在数据入库和前端转换层将可空数组统一规范化为 `[]`）；
+2. **声明独立 `view-transition-name: ai-sidebar` 并禁用交叉动画**：把 AI 侧栏从 `root` 快照层剥离，并显式关闭其过渡伪元素动画：
+   ```css
+   .ai-sidebar {
+       view-transition-name: ai-sidebar;
+   }
+   ::view-transition-group(ai-sidebar),
+   ::view-transition-old(ai-sidebar),
+   ::view-transition-new(ai-sidebar) {
+       animation: none;
+       mix-blend-mode: normal;
+   }
+   ::view-transition-old(ai-sidebar) {
+       display: none;
+   }
+   ```
+
+**企业项目注意点**
+凡是启用了按路由拆包（Code Splitting）或 View Transitions 的 SPA，建议在 Playwright 里加一条零成本的「DOM 存活哨兵」断言：打开 AI 面板后执行 `sidebar.evaluate(el => { el.__persistSentinel = true; })`，跨多个懒加载业务路由往返跳转后再断言 `el.__persistSentinel === true`，确保后续任何重构都不会误删局部 `<Suspense>` 导致面板重挂失忆。
+
+---
+
+## 坑 20：`<Dialog>` 头部关闭、底部 `<DialogCancel>关闭</DialogCancel>` 与 Toast 关闭按钮三方重名，以及保存自动关窗后模型盲点已卸载弹窗
+
+**现象**
+从生产环境真实操作员导出的脱敏诊断日志（`schemaVersion: 1`）中定位出两类高频连环报错：
+1. 打开只读详情弹窗（如「待审核条目详情」「硬件信息详情」）或刚执行完一步弹出成功 Toast 后，AI 调用 `act({ steps: [{ ref: "关闭", action: "press" }] })` 想关掉弹窗，结果报 `label_ambiguous`（命中多个同名「关闭」按钮）；
+2. AI 在编辑弹窗里填完表点「保存」，或在已修改字段的脏表单（`dirty`）弹窗里点「关闭 / 取消」后，高吞吐轻量模型（如 `deepseek-flash`）下一轮要么继续对已经保存并自动卸载的旧弹窗 `ref` 发操作（连报 `component_missing`），要么对着弹出「放弃未保存更改？」确认条的脏弹窗连续死按三四次「关闭」（全部变成 `noEffect` 空转）。
+
+**根因**
+1. **三处「关闭」按钮暴露在同一快照作用域**：统一的 `<Dialog>` 头部自带右上角关闭图标按钮 `label="关闭"`；常规编辑弹窗底部 `<DialogCancel>` 默认文案是「取消」所以不冲突，但部分只读详情弹窗底部显式写了 `<DialogCancel>关闭</DialogCancel>`；再加上全局 `AppToastHost` 里的 `<ToastClose aria-label="关闭">` 未对 Agent 隐藏，导致三颗同名「关闭」同时出现在 `snapshot` 中；
+2. **`act` 返回载荷缺少弹窗生命周期显式信号**：点击保存成功后弹窗自动卸载且底层列表异步刷新，但原生 `act` 只回 `{ ok: true, steps: [...] }`，轻量高速模型在多条批处理中为了省轮次跳过重新 `snapshot`，直接拿旧 `c<N>` 引用点下一项；而在 `dirty` 表单弹窗中点关闭不会直接关窗，而是展开内联 `.dialog-discard[data-asking="true"]` 二次确认栏，模型未收到结构化提示就误以为点击未生效。
+
+**落地解法**
+原语层自动消歧与桥接层生命周期信号同步落地：
+1. **`<DialogCancel>` 同名自动隐身 + `ToastHost` 全局对 Agent 隐藏**：在 `<DialogCancel>` 原语内做自适应判重，当传入文案与头部关闭按钮相同时（如 `children === "关闭"` / `"Close"` 或显式传 `hiddenFromAgent`），自动渲染 `data-agent-hidden="true"`，保留人类视觉习惯的同时对 Agent 只暴露头部唯一的「关闭」；给全局 `AppToastHost` 与 `<Toast>` 统一挂上 `data-agent-hidden="true"`；`<Dialog>` 内联的 `.dialog-discard` 确认条平时挂 `data-agent-hidden={!questioning ? "true" : undefined}`，仅在触发未保存拦截时才向 Agent 暴露「放弃更改 / 继续编辑」；
+2. **`runAgentAct` 返回 `overlayClosed` 与 `dirtyDiscardPromptOpen` 显式信号 + System Prompt 规则对齐**：在桥接层对比 `beforeSnap`、`midSnap` 与 `afterSnap`（覆盖预存弹窗关闭及单次合批 `act` 内开闭弹窗），一旦弹窗关闭即在 `act` 返回 JSON 顶层附加 `{ overlayClosed: true, notice: "Dialog closed and page data refreshed; call snapshot before targeting updated rows or refs." }`；若检测到 `.dialog-discard[data-asking="true"]` 激活，则附加 `{ dirtyDiscardPromptOpen: true, notice: "..." }` 指引按「放弃更改」或「继续编辑」，并在服务端内置提示词中同步写明这两条状态跃迁规则。
+
+**企业项目注意点**
+企业线上环境为了兼顾首字响应速度与推理成本，往往会接入 Flash / Mini 档轻量模型。不要指望轻量模型靠隐式上下文猜出「点保存 = 弹窗已卸载且 `c4` 已失效」：把 `overlayClosed: true` 和 `dirtyDiscardPromptOpen: true` 直接作为工具返回值的显式协议字段喂给模型，能立竿见影地把高速模型的空转与 `component_missing` 压到零。
+
+---
+
+## 坑 21：触达轮次上限或手动停止后要求输入 `continue` 污染上下文，以及中途停止留下悬空 `tool_calls` 引发下一轮 `400` 报错
+
+**现象**
+操作员让 AI 执行跨多个业务页面的巡检或分批核查时遇到两类中断故障：
+1. 早期单段工具循环上限偏低（如 `12` 轮），跨页任务中途撞线停下后，若引导用户在输入框打字发 `continue`，不仅交互割裂，而且往对话历史里塞入多条 `{ role: "user", content: "continue" }` 气泡会干扰部分模型的任务注意力（转去寒暄回复这句指令而非继续刚才的工具链），把聊天记录刷满无意义的 `continue`；
+2. 更严重的是，当操作员在工具正在执行或等待确认中途点击「停止」（或顶部接管条「结束接管」），随后再点继续或追问下一句新问题时，后端大模型网关直接返回 `HTTP 400 Bad Request`（报错 `assistant` 的 `tool_calls` 缺少配对的 `role: "tool"` 响应消息），导致整场对话彻底损坏无法继续使用。
+
+**根因**
+1. **工具循环尾态无需伪造用户文本**：触达轮次上限停下时，`wireHistory` 的末尾天然就是上一轮刚落盘的 `role: "tool"` 消息。按标准工具调用协议，直接把当前 `wireHistory` 原样发给下一轮流式接口就能无缝继续推理，强插一条 `role: "user"` 文本纯粹是反模式；
+2. **中途 `abort` 破坏了 `tool_calls -> tool` 成对闭合不变量**：流式接收完模型输出的 `tool_calls` 后，前端已先将该条 `role: "assistant"` 消息推入 `wireHistory`。若在顺序执行 `for (const tc of turn.toolCalls)` 循环中途被 `AbortController.abort()` 打断跳出，当前被中断及后续尚未执行的 `tc.id` 就没有对应的 `role: "tool"` 消息写入 `wireHistory`，留下悬空的 `tool_calls`，下一轮请求任何校验消息配对的 OpenAI 兼容接口都会必现 `400`。
+
+**落地解法**
+放宽单段上限、零文本一键续跑与 `finally` 协议闭合三步根治：
+1. **提升轮次上限并提供内联/底栏双「继续」按钮**：将单段工具轮次上限调至更贴合多页巡检的 `MAX_TOOL_ROUNDS = 30`；当因触达上限（`round_limit`）、手动停止（`stopped`）或输出截断（`truncated`）停下时，在最后一条助手消息下方内联黄底提示卡与输入框底栏同时渲染一键「继续」按钮；
+2. **按末尾消息角色执行零气泡续跑（`handleContinue`）**：点击「继续」时先清理旧暂停提示框，不往 UI 插入任何用户气泡。若 `wireHistory` 末尾是 `role: "tool"` 或 `role: "user"`，直接复用原 `wireHistory` 启动下一段 `runConversationLoop`；仅当末尾是纯文本回答因 `max_tokens` 截断的 `role: "assistant"` 时，才在首轮请求临时附带一条不展示在 UI 中的续写提示；
+3. **`finally` 强制合成缺失的 `stopped` 工具闭合消息**：在工具循环外维护 `recordedToolCallIds = new Set<string>()`，无论因正常完成、手动停止还是异常退出，统一在 `finally` 中检查 `turn.toolCalls` 里尚未记录的 `tc.id`，为每一条缺口自动合成并追加 `{ role: "tool", tool_call_id: tc.id, name: tc.name, content: JSON.stringify({ ok: false, errorCode: "user_rejected", stopped: true }) }`，从协议层保证 `wireHistory` 在任意时刻被打断后依然 100% 合法闭合。
+
+**企业项目注意点**
+一旦系统接入了会话云端持久化归档（每轮自动把 `wire_messages` 同步到数据库），这条 `finally` 合成闭合更是生命线：否则一次中途停止就会把未闭合的坏历史写进云端存档，用户刷新页面或跨设备恢复会话后照样会持续触发 `400` 死锁。
+
+---
+
+## 坑 22：【特定场景：全局浮空侧边栏演进】条件短路调用 React Hooks 崩溃，以及 `1280px` 视口下顶部居中接管条与浮空面板头部碰撞
+
+**现象**
+在把传统的「挤压主工作区宽度」停靠栏演进为「主内容区零位移 + 鼠标移出自动贴右边缘隐藏」的全局浮空面板（详见 [05-reference-ui-and-interaction-patterns.md](./05-reference-ui-and-interaction-patterns.md)）时，暴露出两个极易在桌面端复现的回归缺陷：
+1. 页面打开 `<Dialog>` 的同时，只要右侧 AI 浮空面板发生开启、关闭或贴边收起状态切换，控制台立刻抛出致命的 `Rendered more/fewer hooks than during the previous render` 错误，整页被错误边界接管；
+2. 在企业最主流的 `1280x800` 笔记本视口下，当 AI 正在运行且右侧 `400px` 宽的浮空面板处于展开态（`right: 12px`）时，固定在屏幕顶部正中央（`left: 50%; transform: translateX(-50%)`）的 `.takeover-bar` 接管胶囊右半截直接撞上甚至遮挡了浮空面板顶部的「新建对话 / 历史 / 钉住 / 关闭」操作按钮栏。
+
+**根因**
+1. **逻辑或 `||` 短路破坏了 React Hooks 调用次数恒定原则**：浮空架构拆出了两个外部状态订阅 Hook：`useAssistantOpen()`（面板总开关开启，含贴边收起态，用于维持业务 `<Dialog>` 处于 `modal={false}`）与 `useAssistantSidebarDocked()`（浮空面板当前实际展开在右侧，用于通知 Toast 和接管条避让）。如果为了图省事把它们直接写进短路表达式 `(useAssistantOpen() || useAssistantSidebarDocked()) && !phone`，当 `useAssistantOpen()` 从 `false` 切为 `true` 时，JS `||` 短路会直接跳过第二个 Hook 调用，导致前后两次渲染的 `useSyncExternalStore` 数量不一致而当场崩溃；
+2. **浮空面板脱离文档流后不再缩窄视口居中参考系**：挤压式停靠栏会把主工作区容器变窄，而全局 Top Layer 接管条与全局浮空面板均以整个 `100vw` 视口定位。在 `1280px` 宽屏下，视口中心点在 `640px`，右侧展开面板左边缘在 `868px`（`1280 - 12 - 400`），当顶部接管胶囊展示状态文案加「暂停」「结束接管」双按钮（或遇到多语言较长文案、稍窄桌面窗口）时，右边界极易越过 `868px` 与面板头部重叠。
+
+**落地解法**
+1. **顶层无条件绑定所有状态 Hook 后再组合布尔表达式**：在 `<Dialog>` 等所有消费组件顶部，严格先把每个 Hook 的返回值赋给独立局部变量，彻底杜绝条件或短路调用：
+   ```tsx
+   const assistantOpen = useAssistantOpen();
+   const assistantDocked = useAssistantSidebarDocked();
+   const assistantActive = (assistantOpen || assistantDocked) && !phone;
+   ```
+2. **面板展开态动态收缩顶部接管胶囊的居中区间（`.takeover-bar-docked`）**：当 `docked`（即 `open && !effectiveCollapsed`，浮空面板实际展开占据右侧）为真且处于桌面视口 `@media (min-width: 720px)` 时，将 `.takeover-bar` 切换为在左侧主可视区间 `[16px, calc(100vw - 424px)]` 内自适应居中：
+   ```css
+   @media (min-width: 720px) {
+       .takeover-bar-docked {
+           left: 16px;
+           right: 424px;
+           width: fit-content;
+           max-width: calc(100vw - 440px);
+           margin-inline: auto;
+           transform: none;
+       }
+   }
+   ```
+   一旦面板自动收起为右边缘 `34px` 宽的浮标把手（`effectiveCollapsed === true`），`docked` 立即变回 `false`，顶部接管胶囊与右下角 `.toast-layer-docked` 同步回到默认全视口定位。
+
+**企业项目注意点**
+除了在 CI 强制开启 ESLint `react-hooks/rules-of-hooks` 拦截短路 Hook 外，凡是涉及多个 `position: fixed` 全局浮层（顶部接管条、右侧浮空面板、右下角 Toast）并存的界面，都应在 Playwright `1280x800` 标准桌面视口下加一条真实 `boundingBox()` 几何不重叠断言（如断言 `takeoverBarBox.x + takeoverBarBox.width <= aiPanelBox.x`），用精确像素边界代替肉眼抽查。

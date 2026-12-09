@@ -42,18 +42,20 @@
 
 ## 文档导航
 
-本手册共五篇正文（1 篇概念入门 + 4 篇企业工程落地），建议按顺序读，也可以按角色跳转：
+本手册共六篇正文（1 篇概念入门 + 4 篇企业工程落地 + 1 篇可参考样式与交互实现设计），建议按顺序读，也可以按角色跳转：
 
 0. [00-overview-ui-sdk-and-webmcp.md](./00-overview-ui-sdk-and-webmcp.md)：概念入门与速览——一文看懂 Vercel UI SDK 与 WebMCP 的原理、官方基准对比（56 秒变 13 秒）、`chrome-devtools-mcp` 本地联调配置、核心权限机制与最小上手步骤。
 1. [01-architecture-and-enterprise-adaptation.md](./01-architecture-and-enterprise-adaptation.md)：整体五层架构拆解，以及前后端分离企业项目的 BFF、RBAC、分级确认、存量组件库共存/替换、敏感区边界和复杂页面（虚拟表格、微前端、i18n）改造方案。
-2. [02-pitfalls-and-fixes.md](./02-pitfalls-and-fixes.md)：实打实踩过的 16 个深坑（12 个核心前端与交互坑 + 4 个前后端分离与上线实测新坑），涵盖 HTML `submit` 信任事件陷阱、焦点归还闪关、非模态弹窗隔离、异步提交竞态、Toast 遮挡确认卡、菜单单子项 `data-agent-hidden` 传染、白名单门禁误伤弹层触发器、推理模型 `max_tokens` 截断、BFF `Flusher` 丢失等，每条附现象、根因、解法与企业注意事项。
+2. [02-pitfalls-and-fixes.md](./02-pitfalls-and-fixes.md)：实打实踩过的 22 个深坑（12 个核心前端与交互坑 + 4 个前后端分离与流式网关坑 + 6 个线上操作日志与全局浮空助手迭代坑），涵盖 HTML `submit` 信任事件陷阱、焦点归还闪关、非模态弹窗隔离、异步提交竞态、Toast 遮挡确认卡、菜单单子项 `data-agent-hidden` 传染、白名单门禁误伤弹层触发器、推理模型 `max_tokens` 截断、BFF `Flusher` 丢失、横向表格滚轮死锁与纵向传递、路由切换零重挂隔离、弹窗关闭按钮消歧与保存关窗信号、无文字「继续」续跑与 `tool_calls` 停止闭合等，每条附现象、根因、解法与企业注意事项。
 3. [03-diagnostics-and-testing.md](./03-diagnostics-and-testing.md)：全链路结构化诊断采集、10 类错误归因与自纠提示（含独立的 `policy_blocked`）、零隐私泄露白名单导出，以及 Vitest + 10 条 Mock-LLM Playwright 黄金回归与全站路由重名自动巡检体系。
 4. [04-migration-checklist.md](./04-migration-checklist.md)：面向前后端分离团队的渐进迁移路线图（含「薄适配共存」与「先纯组件层替换再接 AI」两条起步路径）、UI 交互与自定义工具的选型决策矩阵，以及分角色上线验收 Checklist。
+5. [05-reference-ui-and-interaction-patterns.md](./05-reference-ui-and-interaction-patterns.md)：可参考样式与交互实现设计方案，将非强制绑定但经生产多轮打磨成熟的视觉与微交互单独成篇，涵盖切页零重载的全局浮空贴边自动隐藏与钉住（Pin）面板、纯 GPU 合成层驱动的全局 AI 操作光效、原生 `<details>` 可折叠工具调用卡片、零 XSS 流式 GFM Markdown 渲染，以及用户级云端会话串行归档与管理端热重载设置表单。
 
 ### 按角色阅读建议
 
 - **首次接触 UI SDK / WebMCP 的研发或产品**：先读第 0 篇，快速建立「界面即 API」和双出口的整体概念。
 - **架构师 / 技术负责人**：先读第 1 篇和第 4 篇，重点对齐 BFF 代理、RBAC 边界、L0 到 L2 确认治理和分阶段排期。
-- **前端核心开发**：通读第 1 篇前半段、第 2 篇和第 3 篇，第 2 篇里的 16 个坑几乎每个都会在中后台系统里复现。
+- **前端核心开发**：通读第 1 篇前半段、第 2 篇和第 3 篇（第 2 篇里的 22 个坑几乎每个都会在中后台系统里复现），再按需参考第 5 篇直接复用浮空面板、接管光效与流式渲染实现。
+- **前端 UI / 交互开发与产品设计**：先读第 0 篇建立整体交互认知，再重点查阅第 5 篇的选型对比表与可参考样式设计（浮空贴边隐藏与钉住、GPU 合成层环境光效、可折叠工具卡片、紧凑顶栏与会话归档交互）。
 - **后端 / 安全团队**：重点看第 1 篇的「企业级前后端分离改造」一节和第 4 篇的安全审计 Checklist。
 - **测试 / QA 负责人**：重点看第 3 篇的诊断指标、脱敏合规与 Playwright Mock-LLM 回归范式。

@@ -33,6 +33,8 @@
   - `overlaysBefore` / `overlaysAfter`：调用前后处于打开态的弹层列表；
   - `closedSincePrevCall`：上一次调用结束到本次调用开始之间，悄悄关闭的弹层（抓焦点归还闪关、接口异步关闭）；
   - `closedBeforeReturn`：本次调用内部打开又关掉的弹层。
+- **审批等待与真实执行耗时拆分（`confirmWaitMs` vs `execDurationMs`）**：生产环境中操作员收到 L1/L2 确认卡后，往往要花 15 到 30 秒阅读 Diff 或滚屏核对原表数据。如果只记总耗时 `durationMs`，这 20 多秒人工审阅在日志里看起来就像一次严重的前端卡死或接口超时。实战必须在 `requestAgentConfirm` 挂起期间独立累加 `confirmWaitMs`，落盘时计算 `execDurationMs = Math.max(0, durationMs - confirmWaitMs)`，一眼拆开「等人的时间」与「真正 DOM/API 执行及收敛的时间」。
+- **多步合批明细与单次调用内弹窗开闭计数**：模型常在单次 `act` 内合并「点新建开窗 -> 填多个字段 -> 点保存自动关窗」（`stepCount > 1`，且调用首尾 `overlaysBefore` 与 `overlaysAfter` 均为空）。仅记单步 `action` 或只对比首尾快照差集，既会丢掉中间动作特征，也会漏计这次弹窗生命周期。应在每条记录中同步采集白名单过滤后的动作序列 `actions[]`、稳定目标别名序列 `targetAliases[]`，并结合执行后收敛前中间快照（`midSnap`）与 `steps[].appeared / gone / changes` 统计单次调用内弹层开闭次数（`intraOverlayOpenedCount` / `intraOverlayClosedCount`），一并计入 `overlayTransitions`。
 
 另外单独挂一条 `overlayTransitions` 时间线，直接监听 `agent.subscribe` 里的弹层 `open: true / false` 事件。有了这两组数据，任何弹层闪关都能一眼精确到毫秒级原因。
 
@@ -80,11 +82,13 @@ ProxyManager 的做法是按**整场会话**累积诊断：
 1. **绝不导出任何用户输入、对话正文、工具入参值、响应载荷或异常堆栈原文**；
 2. **路由模板化（`scrubRouteTemplate`）**：把路径里的动态参数、UUID、数字 ID 统一折成占位符，例如 `/orders/ORD-20260401/items/42` -> `/orders/:id/items/:id`；
 3. **会话级稳定别名**：控件 `ref` 和人类可读标签全部映射成导出文件内的稳定代号 `ref_1`、`label_1`、`label_2`。研发既看不到客户名称，又能精确判断「第 4 轮和第 7 轮点的是不是同一个控件」「第 9 轮是不是出现了重名」；
-4. **未知报错骨架提取（`scrubErrorPattern`）**：对报错文本先剥掉引号内的具体控件名/用户输入、URL、长字符串和数字，只保留错误句式骨架（例如 `No button "<label>" in dialog`、`"<label>" isn't available to agents here`），既零隐私泄露又能定位底层源码。
+4. **未知报错骨架提取（`scrubErrorPattern`）**：对报错文本先剥掉引号内的具体控件名/用户输入、URL、长字符串和数字，只保留错误句式骨架（例如 `No button "<label>" in dialog`、`"<label>" isn't available to agents here`），既零隐私泄露又能定位底层源码；
+5. **版本化契约与动作名严格白名单（`schemaVersion: 1`）**：顶层固定声明 `schemaVersion: 1`，工具名与动作名均通过静态白名单（`SAFE_TOOL_NAMES`、`SAFE_ACTIONS`）过滤，每条 `recentCalls` 完整输出脱敏后的 `stepCount`、`actions`、`targetAliases`（如 `target_1`）、`durationMs`、`confirmWaitMs` 与 `execDurationMs`，确保任何未登记的自定义字段或业务载荷都无法混入导出包。
 
 **企业级对接建议**
-ProxyManager 提供的是「复制本次诊断日志」按钮；企业项目可以在此基础上多做一步：
-- 在 AI 面板顶部加一个「反馈问题」按钮，自动把这份零 PII 的白名单 JSON 附加上 `X-AI-Run-Id` 推送到内部工单系统或 Sentry / Datadog；
+ProxyManager 提供的是「复制本次诊断日志」按钮；企业项目可以在此基础上做好两件事：
+- **入口位置放在 AI 助手面板顶部工具栏（`.ai-head`），不要塞进普通用户的「个人账户 / 系统设置」页**：生产实测表明，把「复制脱敏诊断日志」放在常规个人账户页既远离问题第一现场、污染普通账户设置职责，又迫使用户离开当前卡住的页面或弹窗。直接放在常驻右侧的 AI 面板头部工具栏里，哪怕当前业务子路由局部报错或正停在确认卡中间，操作员也能原地一键复制出当前会话的零 PII 诊断 JSON；
+- 在 AI 面板顶部进一步集成「反馈问题」按钮，自动把这份 `schemaVersion: 1` 白名单 JSON 附加上 `X-AI-Run-Id` 推送到内部工单系统或 Sentry / Datadog；
 - 后端 BFF 同时按 `X-AI-Run-Id` 关联模型耗时、Token 消耗和 HTTP 状态码，研发拿到一个 Run ID 就能拼出完整的前后端链路。
 
 ---
@@ -125,6 +129,16 @@ jsdom 的优势是毫秒级反馈，适合把纯逻辑和状态机锁死：
 8. **L2 服务端防篡改与并发冲突拦截**：模拟篡改 `confirmToken` / payload（断言返回 403）以及预演后目标数据版本号变更（断言返回 409 且零副作用）。
 9. **表格行操作菜单的 L0 / L1 / L2 分流**：AI 展开行操作菜单（L0 放行，且不被单条敏感项 `data-agent-hidden` 连坐封杀）-> 点 L2 项报 `policy_blocked` -> 点 L1 项人工拒绝报 `user_rejected` -> 点 L0 导航项成功跳转（守坑 13、坑 14）。
 10. **长度截断自动续写与残缺清理**：Mock-LLM 第 1 段返回 `finish_reason: "length"` 并带尾部残缺 `<` 或未闭合工具标签 -> 断言残缺工具未执行、孤立标签被清理、自动无缝续写拼接，达到轮次上限后展示手动「继续」按钮（守坑 15）。
+
+**生产加固演进：5 条高韧性 UX 与会话归档黄金用例（完整套件扩展至 15 到 16 条）**
+
+当项目进一步演进到全局浮空侧边栏、富文本 Markdown 报告与云端会话同步时，建议在上面 10 条核心用例基础上补齐下面 5 条生产实测黄金回归（加上 `snapshot-audit` 全站巡检共 15 到 16 条 Chromium E2E）：
+
+11. **光标悬停 Markdown 宽表格 / 代码块的纵向滚轮链式传递**：构造纵向溢出的 `.ai-messages` 与横向溢出的多列 GFM 表格（`.ai-md-table-wrap`），将真实光标 `mouse.move` 到表格 `td` 单元格中心（确认 `elementFromPoint` 命中 `td`）并发出 `page.mouse.wheel(0, 220)` -> 断言外层 `.ai-messages.scrollTop > 0` 正常滚动，且滚到底部边界后继续拨动滚轮时底层 `window.scrollY === 0` 零穿透（守坑 17）。
+12. **全周期接管提示常驻 + 主工作区滚轮暂停且不误拒待决确认卡**：挂起首轮 SSE 流断言 `standby` 阶段顶部接管胶囊立即显示；在 `standby` / `acting` 及 L1/L2 确认卡打开期间，将光标移至 `#scroll-root` 触发 `page.mouse.wheel(0, 400)` -> 断言 `window.scrollY === 0` 页面不误滚、接管态立即切为 `paused`，且正在打开的确认卡不被误拒，恢复或批准后流程继续完成（守坑 18）。
+13. **跨懒加载/局部异常路由零闪烁不重挂 + 浮空贴边隐藏与钉住**：在 `.ai-sidebar` DOM 节点写入内存哨兵属性 `__persistSentinel = true`，跨多个懒加载或局部异常子路由往返跳转 -> 断言同一节点全程存活不重挂、主内容区宽度变化 `0px`；验证未钉住时打开 `5s` 空闲未移入或鼠标移出 `0.5s` 后自动收入右边缘浮标把手、点击顶部「钉住（Pin）」开关后常驻，且 `1280x800` 视口下运行态 `.takeover-bar` 与展开的 `.ai-panel` 几何边界零碰撞（守坑 19、坑 22）。
+14. **工具执行中途手动停止自动闭合 `tool_calls` + 零文本「继续」恢复**：在多步工具调用执行或等待期间点击「停止」（或顶部「结束接管」）-> 断言 `finally` 自动为所有未完成 `tool_call_id` 合成 `{ ok: false, errorCode: "user_rejected", stopped: true }` 的 `role: "tool"` 闭合消息；随后点击内联或底栏「继续」按钮 -> 断言不注入任何用户文本气泡，直接从原生工具上下文恢复推理且不触发后端 `400` 错误（守坑 21）。
+15. **用户级云端会话实时归档、刷新自动恢复与跨账号 `404` 隔离**：用户 A 连续完成两段对话并断言云端同步徽标就绪 -> 刷新页面后重新打开 AI 面板，断言自动恢复最近一场会话（含消息与可展开 `<details>` 工具卡片）并可在「历史对话」列表切换或单条删除；退出并登录用户 B 后，断言历史列表为空，且以用户 B 身份直接请求用户 A 的 `GET / PUT / DELETE /api/v1/ai/sessions/:id` 全部返回 `404 not_found`。
 
 **强烈建议配套一条 CI 巡检：`snapshot-audit` 全站路由重名检测**
 在 Playwright 里写一条独立脚本，自动遍历应用所有主要业务路由，在每个页面加载完成后调用 `@ui-sdk` 的 `agent.snapshot()`，断言同一可见作用域下**不存在任何重名可交互控件**。
